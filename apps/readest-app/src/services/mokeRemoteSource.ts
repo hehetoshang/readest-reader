@@ -520,7 +520,10 @@ export function createMokeRemoteSourceTransport(
         }
         const expectedLength = effectiveEnd - requestedStart + 1;
         const contentLength = response.headers.get('content-length');
-        if (contentLength !== null && contentLength !== String(expectedLength)) {
+        if (
+          contentLength !== null &&
+          (!/^\d+$/.test(contentLength) || Number(contentLength) !== expectedLength)
+        ) {
           throw new MokeRemoteSourceError('online.response_invalid', response.status);
         }
         releaseAfterBody(response, expectedLength, cleanupController, controller.signal);

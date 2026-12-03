@@ -1,3 +1,5 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -39,22 +41,76 @@ afterEach(() => {
   window.__MOKE_BOOK_ID = null;
 });
 
-it.each([4, 3, 5])('validates a lengthless 4-byte range with %i bytes in its body', async (size) => {
+it('reads a real HTTP 206 with a zero-padded Content-Length', async () => {
+  const headers = { 'Content-Type': 'application/epub+zip', ETag: '"one"' };
+  const http = createServer((request, result) => {
+    if (request.method === 'HEAD') {
+      result.writeHead(200, { ...headers, 'Content-Length': '8' }).end();
+      return;
+    }
+    const probe = request.headers.range === 'bytes=0-0';
+    result
+      .writeHead(206, {
+        ...headers,
+        'Content-Length': probe ? '1' : '0004',
+        'Content-Range': probe ? 'bytes 0-0/8' : 'bytes 4-7/8',
+      })
+      .end(new Uint8Array(probe ? [0] : [4, 5, 6, 7]));
+  });
+  await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+  const source = `${origin}/read/resource/42.epub?revision=abc-123`;
+  window.__MOKE_SOURCE_SERVER_URL = origin;
+  const transport = createMokeRemoteSourceTransport(source, globalThis.fetch)!;
+  try {
+    await transport.fetch(source, { method: 'HEAD' });
+    const range = await transport.fetch(source, { headers: { Range: 'bytes=4-7' } });
+    expect(range.status).toBe(206);
+    expect(range.headers.get('content-length')).toBe('0004');
+    expect(new Uint8Array(await range.arrayBuffer())).toEqual(new Uint8Array([4, 5, 6, 7]));
+  } finally {
+    transport.close?.();
+    http.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      http.close((error) => (error ? reject(error) : resolve())),
+    );
+  }
+});
+
+it.each([
+  { contentLength: '4', size: 4, valid: true },
+  { contentLength: null, size: 4, valid: true },
+  { contentLength: null, size: 3, valid: false },
+  { contentLength: null, size: 5, valid: false },
+  { contentLength: '0004', size: 3, valid: false },
+  { contentLength: '0004', size: 5, valid: false },
+  { contentLength: '0005', size: 4, valid: false },
+  { contentLength: '+4', size: 4, valid: false },
+  { contentLength: '0x4', size: 4, valid: false },
+  { contentLength: '4e0', size: 4, valid: false },
+  { contentLength: '4.0', size: 4, valid: false },
+  { contentLength: '4, 4', size: 4, valid: false },
+])('validates a 4-byte range with Content-Length $contentLength and $size body bytes', async ({
+  contentLength,
+  size,
+  valid,
+}) => {
   const headers = { 'content-type': 'application/epub+zip', etag: '"one"' };
   const fetch = async (_url: string, init?: RequestInit) => {
     if (init?.method === 'HEAD') return response(200, { ...headers, 'content-length': '8' });
     const probe = new Headers(init?.headers).get('range') === 'bytes=0-0';
+    const length = probe ? '1' : contentLength;
     return response(206, {
       ...headers,
       'content-range': probe ? 'bytes 0-0/8' : 'bytes 4-7/8',
-      ...(probe ? { 'content-length': '1' } : {}),
+      ...(length === null ? {} : { 'content-length': length }),
     }, new Uint8Array(probe ? 1 : size));
   };
   const transport = createMokeRemoteSourceTransport(SOURCE, fetch)!;
   try {
     await transport.fetch(SOURCE, { method: 'HEAD' });
     const range = transport.fetch(SOURCE, { headers: { Range: 'bytes=4-7' } });
-    if (size === 4) {
+    if (valid) {
       expect((await (await range).arrayBuffer()).byteLength).toBe(4);
     } else {
       await expect(range).rejects.toMatchObject({ code: 'online.response_invalid', status: 206 });
