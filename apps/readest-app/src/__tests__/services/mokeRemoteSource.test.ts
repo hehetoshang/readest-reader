@@ -39,6 +39,31 @@ afterEach(() => {
   window.__MOKE_BOOK_ID = null;
 });
 
+it.each([4, 3, 5])('validates a lengthless 4-byte range with %i bytes in its body', async (size) => {
+  const headers = { 'content-type': 'application/epub+zip', etag: '"one"' };
+  const fetch = async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'HEAD') return response(200, { ...headers, 'content-length': '8' });
+    const probe = new Headers(init?.headers).get('range') === 'bytes=0-0';
+    return response(206, {
+      ...headers,
+      'content-range': probe ? 'bytes 0-0/8' : 'bytes 4-7/8',
+      ...(probe ? { 'content-length': '1' } : {}),
+    }, new Uint8Array(probe ? 1 : size));
+  };
+  const transport = createMokeRemoteSourceTransport(SOURCE, fetch)!;
+  try {
+    await transport.fetch(SOURCE, { method: 'HEAD' });
+    const range = transport.fetch(SOURCE, { headers: { Range: 'bytes=4-7' } });
+    if (size === 4) {
+      expect((await (await range).arrayBuffer()).byteLength).toBe(4);
+    } else {
+      await expect(range).rejects.toMatchObject({ code: 'online.response_invalid', status: 206 });
+    }
+  } finally {
+    transport.close?.();
+  }
+});
+
 it('reports a stalled chapter body after all retries and cancels its transport', async () => {
   vi.useFakeTimers();
   const failed = vi.fn();

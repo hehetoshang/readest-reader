@@ -197,6 +197,36 @@ async function abortResponse(response: Response): Promise<void> {
   await response.body?.cancel().catch(() => undefined);
 }
 
+async function readRangeWithoutContentLength(
+  response: Response,
+  expectedLength: number,
+): Promise<ArrayBuffer> {
+  const bytes = new Uint8Array(expectedLength);
+  const reader = response.body?.getReader();
+  if (!reader) throw new MokeRemoteSourceError('online.response_invalid', response.status);
+
+  // Content-Range has already been verified. Bound allocation to that range
+  // even when an intermediary streams the response without Content-Length.
+  let offset = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        if (offset === expectedLength) return bytes.buffer;
+        throw new MokeRemoteSourceError('online.response_invalid', response.status);
+      }
+      if (value.byteLength > expectedLength - offset) {
+        await reader.cancel().catch(() => undefined);
+        throw new MokeRemoteSourceError('online.response_invalid', response.status);
+      }
+      bytes.set(value, offset);
+      offset += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 function validateResponseIdentity(response: Response, context: MokeRemoteSourceContext): void {
   if (response.redirected || response.url !== context.url) {
     throw new MokeRemoteSourceError('online.response_invalid', response.status);
@@ -280,7 +310,9 @@ export function createMokeRemoteSourceTransport(
       configurable: true,
       value: async () => {
         try {
-          const body = await readBody();
+          const body = response.headers.has('content-length')
+            ? await readBody()
+            : await readRangeWithoutContentLength(response, expectedLength);
           if (signal.aborted) throw new DOMException('Online read cancelled', 'AbortError');
           if (body.byteLength !== expectedLength) {
             throw new MokeRemoteSourceError('online.response_invalid', response.status);
@@ -396,13 +428,14 @@ export function createMokeRemoteSourceTransport(
           validateRepresentation(response, context);
 
           const contentRange = response.headers.get('content-range')?.match(CONTENT_RANGE_HEADER);
+          const contentLength = response.headers.get('content-length');
           const size = Number(contentRange?.[3]);
           const etag = response.headers.get('etag');
           if (
             !contentRange ||
             contentRange[1] !== '0' ||
             contentRange[2] !== '0' ||
-            response.headers.get('content-length') !== '1' ||
+            (contentLength !== null && contentLength !== '1') ||
             !Number.isSafeInteger(size) ||
             size <= 0 ||
             !etag ||
@@ -417,7 +450,9 @@ export function createMokeRemoteSourceTransport(
             throw new MokeRemoteSourceError('online.resource_changed', response.status);
           }
 
-          const firstByte = await response.arrayBuffer();
+          const firstByte = contentLength !== null
+            ? await response.arrayBuffer()
+            : await readRangeWithoutContentLength(response, 1);
           if (controller.signal.aborted)
             throw new DOMException('Online read cancelled', 'AbortError');
           if (firstByte.byteLength !== 1) {
@@ -484,7 +519,8 @@ export function createMokeRemoteSourceTransport(
           throw new MokeRemoteSourceError('online.response_invalid', response.status);
         }
         const expectedLength = effectiveEnd - requestedStart + 1;
-        if (Number(response.headers.get('content-length')) !== expectedLength) {
+        const contentLength = response.headers.get('content-length');
+        if (contentLength !== null && contentLength !== String(expectedLength)) {
           throw new MokeRemoteSourceError('online.response_invalid', response.status);
         }
         releaseAfterBody(response, expectedLength, cleanupController, controller.signal);
