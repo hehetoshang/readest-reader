@@ -112,24 +112,46 @@ describe('real ZIP / EPUB parser over the online Range transport', () => {
   });
 
   it.each([
-    false,
-    true,
-  ])('loads nested %s directory and both chapter targets with bounded traffic', async (ncx) => {
+    { ncx: false, framing: 'content-length' },
+    { ncx: true, framing: 'content-length' },
+    { ncx: false, framing: 'chunked-data' },
+    { ncx: false, framing: 'chunked-all' },
+  ])('loads both chapter targets with bounded traffic ($ncx, $framing)', async ({ ncx, framing }) => {
     const bytes = fixture(ncx);
     let failures = 0;
     const endpoint = server(bytes, () => ++failures === 2);
+    const responses: Array<{ range: string; length: string | null; encoding: string | null }> = [];
     const http = createServer(async (request, response) => {
       const result = await endpoint.fetch(SOURCE, {
         method: request.method,
         headers: request.headers as Record<string, string>,
       });
-      response.writeHead(result.status, Object.fromEntries(result.headers));
-      response.end(new Uint8Array(await result.arrayBuffer()));
+      const headers = Object.fromEntries(result.headers);
+      const range = request.headers.range;
+      const body = new Uint8Array(await result.arrayBuffer());
+      const chunked = result.status === 206 &&
+        (framing === 'chunked-all' || (framing === 'chunked-data' && range !== 'bytes=0-0'));
+      if (chunked) delete headers['content-length'];
+      response.writeHead(result.status, headers);
+      if (chunked) response.write(body); // HTTP/1.1 adds Transfer-Encoding: chunked.
+      response.end(chunked ? undefined : body);
     });
     await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve));
     const origin = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
     const source = `${origin}/api/book/42.epub`;
     window.__MOKE_SOURCE_SERVER_URL = origin;
+    const fetchRange = async (url: string, init?: RequestInit) => {
+      const response = await globalThis.fetch(url, init);
+      const range = new Headers(init?.headers).get('range');
+      if (range && response.status === 206) {
+        responses.push({
+          range,
+          length: response.headers.get('content-length'),
+          encoding: response.headers.get('transfer-encoding'),
+        });
+      }
+      return response;
+    };
     let file: RemoteFile | undefined;
     try {
       file = await new RemoteFile(
@@ -137,7 +159,7 @@ describe('real ZIP / EPUB parser over the online Range transport', () => {
         'book.epub',
         '',
         Date.now(),
-        createMokeRemoteSourceTransport(source, (url, init) => globalThis.fetch(url, init))!,
+        createMokeRemoteSourceTransport(source, fetchRange)!,
       ).open();
 
       const { book } = await new DocumentLoader(file).open();
@@ -154,12 +176,23 @@ describe('real ZIP / EPUB parser over the online Range transport', () => {
       const transferred = endpoint.reads.reduce((sum, [start, end]) => sum + end - start + 1, 0);
       expect(transferred).toBeLessThan(bytes.length / 5);
       expect(endpoint.reads.some(([, end]) => end === bytes.length - 1)).toBe(true);
+      expect(responses[0]).toMatchObject(framing === 'chunked-all'
+        ? { length: null, encoding: 'chunked' }
+        : { length: '1', encoding: null });
+      const firstRead = responses.find(({ range }) => range !== 'bytes=0-0');
+      if (framing === 'content-length') {
+        expect(firstRead?.length).toMatch(/^\d+$/);
+      } else {
+        expect(firstRead).toMatchObject({ length: null, encoding: 'chunked' });
+      }
       process.stdout.write(
         JSON.stringify({
           directory: ncx ? 'NCX' : 'EPUB3 nav',
+          framing,
           size: bytes.length,
           rangeRequests: requests,
           transferred,
+          firstRead,
         }) + '\n',
       );
     } finally {
